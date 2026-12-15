@@ -1,9 +1,11 @@
 [package]
 name = "rawcat"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 readme = "README.md"
+repository = "https://github.com/zbw182/rawcat"
+homepage = "https://github.com/zbw182/rawcat"
 description = "Fast, SSH- and tmux-native terminal RAW image viewer for Kitty (Sony ARW, CR3, NEF, DNG, RAF, etc.)."
 keywords = ["raw", "kitty", "terminal", "photography", "arw"]
 categories = ["command-line-utilities", "multimedia::images"]
