@@ -1,17 +1,22 @@
 //! rawcat: Fast, SSH- and tmux-native terminal RAW image viewer for Kitty.
 
+mod fast_raw;
+mod kitty;
+
 use anyhow::{anyhow, Context, Result};
-use base64::Engine;
 use clap::Parser;
-use image::imageops::FilterType;
+use fast_image_resize::images::Image as FirImage;
+use fast_image_resize::{FilterType as FirFilter, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use image::{DynamicImage, ImageDecoder, ImageReader, RgbImage};
 use rawler::decoders::{Orientation, RawDecodeParams};
 use rawler::imgop::develop::{Intermediate, RawDevelop};
 use rawler::rawsource::RawSource;
 use std::io::{self, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::time::Instant;
+use zune_jpeg::zune_core::colorspace::ColorSpace;
+use zune_jpeg::zune_core::options::DecoderOptions;
+use zune_jpeg::JpegDecoder;
 
 const RAW_EXTENSIONS: &[&str] = &[
     "arw", "srf", "sr2", "dng", "nef", "nrw", "cr2", "cr3", "crw", "raf", "orf", "rw2", "pef",
@@ -73,6 +78,23 @@ fn is_raw_path(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+fn is_jpeg_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .map(|e| matches!(e.to_ascii_lowercase().as_str(), "jpg" | "jpeg"))
+        .unwrap_or(false)
+}
+
+fn swaps_dimensions(orient: Orientation) -> bool {
+    matches!(
+        orient,
+        Orientation::Rotate90
+            | Orientation::Rotate270
+            | Orientation::Transpose
+            | Orientation::Transverse
+    )
+}
+
 fn apply_orientation(img: RgbImage, orient: Orientation) -> RgbImage {
     match orient {
         Orientation::Normal | Orientation::Unknown => img,
@@ -81,23 +103,89 @@ fn apply_orientation(img: RgbImage, orient: Orientation) -> RgbImage {
         Orientation::Rotate180 => image::imageops::rotate180(&img),
         Orientation::Rotate90 => image::imageops::rotate90(&img),
         Orientation::Rotate270 => image::imageops::rotate270(&img),
-        Orientation::Transpose => image::imageops::flip_horizontal(&image::imageops::rotate90(&img)),
+        Orientation::Transpose => {
+            image::imageops::flip_horizontal(&image::imageops::rotate90(&img))
+        }
         Orientation::Transverse => {
             image::imageops::flip_horizontal(&image::imageops::rotate270(&img))
         }
     }
 }
 
+fn decode_jpeg_rgb8(jpeg_bytes: &[u8]) -> Result<RgbImage> {
+    let opts = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGB);
+    let mut decoder = JpegDecoder::new_with_options(Cursor::new(jpeg_bytes), opts);
+    let pixels = decoder
+        .decode()
+        .map_err(|e| anyhow!("JPEG decode failed: {:?}", e))?;
+    let info = decoder
+        .info()
+        .ok_or_else(|| anyhow!("Missing JPEG dimensions"))?;
+    RgbImage::from_raw(info.width as u32, info.height as u32, pixels)
+        .ok_or_else(|| anyhow!("Invalid decoded JPEG RGB buffer"))
+}
+
+/// Resize with SIMD (`fast_image_resize`) BEFORE applying orientation,
+/// so rotation/flip runs on the small output image instead of the full preview.
+fn resize_and_orient(img: RgbImage, orient: Orientation, max_width: u32) -> Result<RgbImage> {
+    let (src_w, src_h) = (img.width(), img.height());
+    let swapped = swaps_dimensions(orient);
+    let final_w_before_resize = if swapped { src_h } else { src_w };
+
+    let resized = if max_width > 0 && final_w_before_resize > max_width {
+        let ratio = max_width as f32 / final_w_before_resize as f32;
+        let (dst_w, dst_h) = if swapped {
+            let new_w = ((src_w as f32 * ratio).round() as u32).max(1);
+            (new_w, max_width)
+        } else {
+            let new_h = ((src_h as f32 * ratio).round() as u32).max(1);
+            (max_width, new_h)
+        };
+
+        let src_fir = FirImage::from_vec_u8(src_w, src_h, img.into_raw(), PixelType::U8x3)
+            .map_err(|e| anyhow!("FIR src error: {}", e))?;
+        let mut dst_fir = FirImage::new(dst_w, dst_h, PixelType::U8x3);
+        let mut resizer = Resizer::new();
+        resizer
+            .resize(
+                &src_fir,
+                &mut dst_fir,
+                &ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FirFilter::Bilinear)),
+            )
+            .map_err(|e| anyhow!("FIR resize error: {}", e))?;
+
+        RgbImage::from_raw(dst_w, dst_h, dst_fir.into_vec())
+            .ok_or_else(|| anyhow!("Invalid resized RGB buffer"))?
+    } else {
+        img
+    };
+
+    Ok(apply_orientation(resized, orient))
+}
+
 struct DecodedPreview {
     image: RgbImage,
-    tag: String,
+    tag: &'static str,
     camera: Option<String>,
     orient: String,
 }
 
-fn decode_stdin_image() -> Result<DecodedPreview> {
+fn decode_stdin_image(max_width: u32) -> Result<DecodedPreview> {
     let mut buf = Vec::new();
     io::stdin().read_to_end(&mut buf)?;
+    // Fast path for JPEG on stdin
+    if buf.get(0..2) == Some(&[0xFF, 0xD8]) {
+        if let Ok(rgb) = decode_jpeg_rgb8(&buf) {
+            let (orient, camera) = fast_raw::parse_jpeg_exif_meta(&buf, false);
+            let final_img = resize_and_orient(rgb, orient, max_width)?;
+            return Ok(DecodedPreview {
+                image: final_img,
+                tag: "stdin",
+                camera,
+                orient: format!("{:?}", orient),
+            });
+        }
+    }
     let reader = ImageReader::new(Cursor::new(buf)).with_guessed_format()?;
     let mut dec = reader.into_decoder()?;
     let img_orient = dec
@@ -105,19 +193,42 @@ fn decode_stdin_image() -> Result<DecodedPreview> {
         .unwrap_or(image::metadata::Orientation::NoTransforms);
     let mut dyn_img = DynamicImage::from_decoder(dec)?;
     dyn_img.apply_orientation(img_orient);
+    let final_img = resize_and_orient(dyn_img.to_rgb8(), Orientation::Normal, max_width)?;
     Ok(DecodedPreview {
-        image: dyn_img.to_rgb8(),
-        tag: "stdin".to_string(),
+        image: final_img,
+        tag: "stdin",
         camera: None,
         orient: format!("{:?}", img_orient),
     })
 }
 
-fn decode_preview(path: &Path, full_decode: bool) -> Result<DecodedPreview> {
+fn decode_preview(
+    path: &Path,
+    full_decode: bool,
+    max_width: u32,
+    want_info: bool,
+) -> Result<DecodedPreview> {
     if path == Path::new("-") {
-        return decode_stdin_image();
+        return decode_stdin_image(max_width);
     }
+
     if is_raw_path(path) {
+        // Fast path: seek-only container parse + SIMD zune-jpeg decode (reads ~300 KB instead of 40+ MB)
+        if !full_decode {
+            if let Some(fast) = fast_raw::extract_fast_raw_preview(path, max_width, want_info) {
+                if let Ok(rgb) = decode_jpeg_rgb8(&fast.jpeg) {
+                    let final_img = resize_and_orient(rgb, fast.orient, max_width)?;
+                    return Ok(DecodedPreview {
+                        image: final_img,
+                        tag: "embedded",
+                        camera: fast.camera,
+                        orient: format!("{:?}", fast.orient),
+                    });
+                }
+            }
+        }
+
+        // Fallback: full rawler decode (handles exotic formats or --full-decode)
         let rawsource = RawSource::new(path)
             .with_context(|| format!("Failed to open {}", path.display()))?;
         let decoder = rawler::get_decoder(&rawsource)
@@ -130,7 +241,9 @@ fn decode_preview(path: &Path, full_decode: bool) -> Result<DecodedPreview> {
             .and_then(|m| m.exif.orientation)
             .map(Orientation::from_u16)
             .unwrap_or(Orientation::Normal);
-        let camera = md.as_ref().map(|m| format!("{} {}", m.make, m.model).trim().to_string());
+        let camera = md
+            .as_ref()
+            .map(|m| format!("{} {}", m.make, m.model).trim().to_string());
 
         if !full_decode {
             if let Some(img) = decoder
@@ -140,9 +253,10 @@ fn decode_preview(path: &Path, full_decode: bool) -> Result<DecodedPreview> {
                 .or_else(|| decoder.full_image(&rawsource, &params).ok().flatten())
                 .or_else(|| decoder.thumbnail_image(&rawsource, &params).ok().flatten())
             {
+                let final_img = resize_and_orient(img.to_rgb8(), orient, max_width)?;
                 return Ok(DecodedPreview {
-                    image: apply_orientation(img.to_rgb8(), orient),
-                    tag: "embedded".to_string(),
+                    image: final_img,
+                    tag: "embedded",
                     camera,
                     orient: format!("{:?}", orient),
                 });
@@ -177,211 +291,71 @@ fn decode_preview(path: &Path, full_decode: bool) -> Result<DecodedPreview> {
                 .ok_or_else(|| anyhow!("Failed to convert RAW to image"))?
                 .to_rgb8(),
         };
+        let final_img = resize_and_orient(rgb, final_orient, max_width)?;
         return Ok(DecodedPreview {
-            image: apply_orientation(rgb, final_orient),
-            tag: "demosaiced".to_string(),
+            image: final_img,
+            tag: "demosaiced",
             camera,
             orient: format!("{:?}", final_orient),
         });
+    }
+
+    // Fast path for standard JPEG files
+    if is_jpeg_path(path) {
+        let data = std::fs::read(path)
+            .with_context(|| format!("Failed to open image {}", path.display()))?;
+        if let Ok(rgb) = decode_jpeg_rgb8(&data) {
+            let (orient, camera) = fast_raw::parse_jpeg_exif_meta(&data, want_info);
+            let final_img = resize_and_orient(rgb, orient, max_width)?;
+            return Ok(DecodedPreview {
+                image: final_img,
+                tag: "jpeg",
+                camera,
+                orient: format!("{:?}", orient),
+            });
+        }
     }
 
     let reader = ImageReader::open(path)
         .with_context(|| format!("Failed to open image {}", path.display()))?
         .with_guessed_format()?;
     let mut dec = reader.into_decoder()?;
-    let img_orient = dec.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+    let img_orient = dec
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
     let mut dyn_img = DynamicImage::from_decoder(dec)?;
     dyn_img.apply_orientation(img_orient);
+    let final_img = resize_and_orient(dyn_img.to_rgb8(), Orientation::Normal, max_width)?;
     Ok(DecodedPreview {
-        image: dyn_img.to_rgb8(),
-        tag: "raster".to_string(),
+        image: final_img,
+        tag: "raster",
         camera: None,
         orient: format!("{:?}", img_orient),
     })
 }
 
-fn encode_fast_png(image: &RgbImage, max_width: u32) -> Result<(Vec<u8>, u32, u32)> {
-    let resized = if max_width > 0 && image.width() > max_width {
-        let ratio = max_width as f32 / image.width() as f32;
-        let new_h = ((image.height() as f32 * ratio).round() as u32).max(1);
-        image::imageops::resize(image, max_width, new_h, FilterType::Triangle)
-    } else {
-        image.clone()
-    };
-    let (w, h) = (resized.width(), resized.height());
-    let mut png_bytes = Vec::new();
-    let encoder = image::codecs::png::PngEncoder::new_with_quality(
-        Cursor::new(&mut png_bytes),
-        image::codecs::png::CompressionType::Fast,
-        image::codecs::png::FilterType::Sub,
-    );
-    DynamicImage::ImageRgb8(resized).write_with_encoder(encoder)?;
-    Ok((png_bytes, w, h))
-}
-
-fn in_tmux() -> bool {
-    std::env::var_os("TMUX").is_some()
-}
-
-fn wrap_tmux(seq: &[u8], use_tmux: bool) -> Vec<u8> {
-    if !use_tmux {
-        return seq.to_vec();
+fn encode_fast_png(image: &RgbImage) -> Result<Vec<u8>> {
+    let (w, h) = (image.width(), image.height());
+    let mut png_bytes = Vec::with_capacity((w as usize * h as usize * 3) / 2);
+    {
+        let mut encoder = png::Encoder::new(&mut png_bytes, w, h);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
+        encoder.set_filter(png::Filter::Sub);
+        let mut writer = encoder.write_header()?;
+        writer.write_image_data(image.as_raw())?;
     }
-    let mut out = Vec::with_capacity(seq.len() + 16);
-    out.extend_from_slice(b"\x1bPtmux;");
-    for &b in seq {
-        if b == 0x1b {
-            out.push(0x1b);
-            out.push(0x1b);
-        } else {
-            out.push(b);
-        }
-    }
-    out.extend_from_slice(b"\x1b\\");
-    out
-}
-
-fn terminal_pane_window_size() -> Option<(u16, u16, u16, u16)> {
-    // 1. Inside `fzf --preview`, fzf pipes stdout (no TTY ioctl) and provides exact preview box cells.
-    if let (Ok(c_str), Ok(l_str)) = (
-        std::env::var("FZF_PREVIEW_COLUMNS"),
-        std::env::var("FZF_PREVIEW_LINES"),
-    ) {
-        if let (Ok(cols), Ok(rows)) = (c_str.parse::<u16>(), l_str.parse::<u16>()) {
-            if cols > 0 && rows > 0 {
-                return Some((cols, rows, cols.saturating_mul(10), rows.saturating_mul(20)));
-            }
-        }
-    }
-
-    // 2. Normal terminal / tmux split pane: ioctl(TIOCGWINSZ) returns the exact active pane size.
-    unsafe {
-        let mut ws: libc::winsize = std::mem::zeroed();
-        for fd in [libc::STDOUT_FILENO, libc::STDERR_FILENO, libc::STDIN_FILENO] {
-            if libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) == 0 && ws.ws_col > 0 && ws.ws_row > 0 {
-                let cols = ws.ws_col;
-                // Reserve 2 rows for prompt / info line so the image never scrolls off top
-                let rows = ws.ws_row.saturating_sub(2).max(4);
-                let (wpx, hpx) = if ws.ws_xpixel > 0 && ws.ws_ypixel > 0 {
-                    let cell_h = ws.ws_ypixel as f32 / ws.ws_row as f32;
-                    (ws.ws_xpixel, (cell_h * rows as f32).round().max(16.0) as u16)
-                } else {
-                    // tmux panes often report 0x0 pixels; standard monospace cell is ~1:2
-                    (cols.saturating_mul(10), rows.saturating_mul(20))
-                };
-                return Some((cols, rows, wpx, hpx));
-            }
-        }
-        None
-    }
-}
-
-fn display_png_in_kitty(
-    png_bytes: &[u8],
-    img_w: u32,
-    img_h: u32,
-    cols: Option<u32>,
-    tmux_pt: Option<bool>,
-) -> Result<()> {
-    if let Ok(kitten_bin) = which::which("kitten") {
-        let pt = match tmux_pt {
-            Some(true) => "tmux",
-            Some(false) => "none",
-            None => "detect",
-        };
-        let mut cmd = Command::new(kitten_bin);
-        cmd.args([
-            "icat",
-            "--transfer-mode=stream",
-            "--stdin=yes",
-            "--detection-timeout=0.3",
-            &format!("--passthrough={}", pt),
-            "--fit=both",
-            "--scale-up",
-            "--align=left",
-        ]);
-        if let Some((pcols, prows, wpx, hpx)) = terminal_pane_window_size() {
-            cmd.arg(format!("--use-window-size={},{},{},{}", pcols, prows, wpx, hpx));
-        }
-        if let Some(c) = cols.filter(|&c| c > 0) {
-            let rows = ((c as f32) * (img_h as f32 / img_w.max(1) as f32) * 0.5)
-                .round()
-                .max(4.0) as u32;
-            cmd.arg(format!("--place={}x{}@0x0", c, rows));
-        }
-        cmd.stdin(Stdio::piped());
-        let mut child = cmd.spawn()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(png_bytes)?;
-        }
-        let _ = child.wait();
-        return Ok(());
-    }
-
-    // Pure-Rust Kitty Graphics Protocol fallback
-    let b64 = base64::engine::general_purpose::STANDARD.encode(png_bytes);
-    let b64_bytes = b64.as_bytes();
-    let use_tmux = tmux_pt.unwrap_or_else(in_tmux);
-    let mut stdout = io::stdout().lock();
-
-    let mut offset = 0;
-    let mut first = true;
-    while offset < b64_bytes.len() {
-        let end = (offset + 4096).min(b64_bytes.len());
-        let chunk = &b64_bytes[offset..end];
-        offset = end;
-        let more = if offset < b64_bytes.len() { 1 } else { 0 };
-
-        let header = if first {
-            first = false;
-            if let Some(c) = cols.filter(|&c| c > 0) {
-                format!("a=T,f=100,t=d,q=2,m={},c={}", more, c)
-            } else {
-                format!("a=T,f=100,t=d,q=2,m={}", more)
-            }
-        } else {
-            format!("m={}", more)
-        };
-
-        let mut seq = Vec::with_capacity(header.len() + chunk.len() + 8);
-        seq.extend_from_slice(b"\x1b_G");
-        seq.extend_from_slice(header.as_bytes());
-        seq.push(b';');
-        seq.extend_from_slice(chunk);
-        seq.extend_from_slice(b"\x1b\\");
-        stdout.write_all(&wrap_tmux(&seq, use_tmux))?;
-    }
-    stdout.write_all(b"\n")?;
-    stdout.flush()?;
-    Ok(())
-}
-
-fn clear_kitty(tmux_pt: Option<bool>) {
-    if let Ok(kitten_bin) = which::which("kitten") {
-        let pt = match tmux_pt {
-            Some(true) => "tmux",
-            Some(false) => "none",
-            None => "detect",
-        };
-        let _ = Command::new(kitten_bin)
-            .args([
-                "icat",
-                "--clear-all",
-                "--detection-timeout=0.3",
-                &format!("--passthrough={}", pt),
-            ])
-            .status();
-        return;
-    }
-    let use_tmux = tmux_pt.unwrap_or_else(in_tmux);
-    let mut stdout = io::stdout().lock();
-    let _ = stdout.write_all(&wrap_tmux(b"\x1b_Ga=d,d=A\x1b\\", use_tmux));
-    let _ = stdout.flush();
+    Ok(png_bytes)
 }
 
 fn wait_for_keypress() {
     use std::os::unix::io::AsRawFd;
-    let tty_file = match std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty") {
+    let tty_file = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+    {
         Ok(f) => f,
         Err(_) => return,
     };
@@ -425,7 +399,7 @@ fn main() -> Result<()> {
     };
 
     if cli.clear {
-        clear_kitty(tmux_pt);
+        kitty::clear_kitty(tmux_pt);
         return Ok(());
     }
 
@@ -435,8 +409,9 @@ fn main() -> Result<()> {
 
     for path in &cli.files {
         let t0 = Instant::now();
-        let decoded = decode_preview(path, cli.full_decode)?;
-        let (png_bytes, w, h) = encode_fast_png(&decoded.image, cli.max_width)?;
+        let decoded = decode_preview(path, cli.full_decode, cli.max_width, cli.info)?;
+        let (w, h) = (decoded.image.width(), decoded.image.height());
+        let png_bytes = encode_fast_png(&decoded.image)?;
         let t_dec = t0.elapsed().as_secs_f64() * 1000.0;
 
         if cli.stdout_png {
@@ -447,7 +422,7 @@ fn main() -> Result<()> {
         }
 
         let t_tx0 = Instant::now();
-        display_png_in_kitty(&png_bytes, w, h, cli.cols, tmux_pt)?;
+        kitty::display_png_in_kitty(&png_bytes, w, h, cli.cols, tmux_pt)?;
         let t_tx = t_tx0.elapsed().as_secs_f64() * 1000.0;
 
         if cli.info {
@@ -477,7 +452,7 @@ fn main() -> Result<()> {
 
         if cli.wait {
             wait_for_keypress();
-            clear_kitty(tmux_pt);
+            kitty::clear_kitty(tmux_pt);
         }
     }
 
