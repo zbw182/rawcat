@@ -1,12 +1,18 @@
-//! rawcat: Fast, SSH- and tmux-native terminal RAW image viewer for Kitty.
+//! rawcat: Fast, SSH- and tmux-native terminal RAW image viewer.
 
+mod cache;
 mod fast_raw;
+mod hist;
 mod kitty;
+mod layout;
+mod render;
+mod tui;
 
 use anyhow::{anyhow, Context, Result};
 use clap::Parser;
 use fast_image_resize::images::Image as FirImage;
 use fast_image_resize::{FilterType as FirFilter, PixelType, ResizeAlg, ResizeOptions, Resizer};
+use fast_raw::ExifSummary;
 use image::{DynamicImage, ImageDecoder, ImageReader, RgbImage};
 use rawler::decoders::{Orientation, RawDecodeParams};
 use rawler::imgop::develop::{Intermediate, RawDevelop};
@@ -23,14 +29,16 @@ const RAW_EXTENSIONS: &[&str] = &[
     "srw", "iiq", "3fr", "fff", "erf", "mef", "mrw", "x3f",
 ];
 
+const RASTER_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "tif", "tiff", "webp"];
+
 #[derive(Parser)]
 #[command(
     name = "rawcat",
     version,
-    about = "Fast terminal RAW image viewer for Kitty over SSH/tmux (Sony ARW, CR3, NEF, DNG, RAF, etc.)."
+    about = "Fast terminal RAW image viewer for Kitty/iTerm2/Sixel/Blocks over SSH & tmux (ARW, CR3, NEF, DNG, RAF, etc.)."
 )]
 struct Cli {
-    /// One or more RAW or standard image files to display
+    /// One or more RAW/image files or directories to display (use `-` for stdin)
     #[arg(value_name = "FILE")]
     files: Vec<PathBuf>,
 
@@ -42,7 +50,11 @@ struct Cli {
     #[arg(short = 'w', long, default_value_t = 640)]
     max_width: u32,
 
-    /// Optional terminal column width for Kitty placement
+    /// Auto-size pixel width from terminal pixel dimensions (`ws_xpixel`)
+    #[arg(long)]
+    auto_width: bool,
+
+    /// Optional terminal column width for placement
     #[arg(short = 'c', long)]
     cols: Option<u32>,
 
@@ -50,13 +62,49 @@ struct Cli {
     #[arg(long)]
     wait: bool,
 
-    /// Print EXIF / timing metadata line beneath each image
+    /// Print EXIF metadata (camera, lens, focal, f-stop, shutter, ISO, date) + timing
     #[arg(short = 'i', long)]
     info: bool,
+
+    /// Print 1-line Unicode luminance histogram + shadow/highlight clipping %
+    #[arg(long)]
+    hist: bool,
+
+    /// Interactive viewer & quick culler (j/k nav, z 1:1 zoom, i EXIF/hist, d RAW, p pick)
+    #[arg(short = 'I', long)]
+    interactive: bool,
+
+    /// Optional file path to save picked filenames from interactive mode
+    #[arg(long, value_name = "PATH")]
+    picks_out: Option<PathBuf>,
+
+    /// Render a parallel-decoded numbered contact sheet grid
+    #[arg(long)]
+    grid: bool,
+
+    /// Number of columns for `--grid` contact sheet (default: 4)
+    #[arg(long, default_value_t = 4)]
+    grid_cols: usize,
+
+    /// Stitch 2+ images side-by-side for comparison
+    #[arg(long)]
+    compare: bool,
+
+    /// Terminal graphics protocol (auto detects Kitty/Ghostty/WezTerm, iTerm2, Sixel, or truecolor blocks)
+    #[arg(short = 'p', long, value_enum, default_value_t = render::Protocol::Auto)]
+    protocol: render::Protocol,
 
     /// Force full RAW demosaic instead of fast embedded JPEG preview
     #[arg(long)]
     full_decode: bool,
+
+    /// Bypass `~/.cache/rawcat/` disk PNG cache
+    #[arg(long)]
+    no_cache: bool,
+
+    /// Use tighter PNG compression (auto-enabled over SSH for smaller wire payloads)
+    #[arg(long)]
+    ssh_compress: bool,
 
     /// Output raw PNG bytes to stdout (for piping into yazi/lf/other tools)
     #[arg(long)]
@@ -71,10 +119,20 @@ struct Cli {
     no_tmux: bool,
 }
 
-fn is_raw_path(path: &Path) -> bool {
+pub fn is_raw_path(path: &Path) -> bool {
     path.extension()
         .and_then(|s| s.to_str())
         .map(|e| RAW_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
+        .unwrap_or(false)
+}
+
+fn is_supported_image_path(path: &Path) -> bool {
+    if is_raw_path(path) {
+        return true;
+    }
+    path.extension()
+        .and_then(|s| s.to_str())
+        .map(|e| RASTER_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
         .unwrap_or(false)
 }
 
@@ -83,6 +141,31 @@ fn is_jpeg_path(path: &Path) -> bool {
         .and_then(|s| s.to_str())
         .map(|e| matches!(e.to_ascii_lowercase().as_str(), "jpg" | "jpeg"))
         .unwrap_or(false)
+}
+
+fn expand_inputs(inputs: &[PathBuf]) -> Result<(Vec<PathBuf>, bool)> {
+    let mut out = Vec::new();
+    let mut saw_dir = false;
+    for p in inputs {
+        if p == Path::new("-") {
+            out.push(p.clone());
+            continue;
+        }
+        if p.is_dir() {
+            saw_dir = true;
+            let mut dir_files: Vec<PathBuf> = std::fs::read_dir(p)
+                .with_context(|| format!("Failed to read directory {}", p.display()))?
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|fp| fp.is_file() && is_supported_image_path(fp))
+                .collect();
+            dir_files.sort();
+            out.extend(dir_files);
+        } else {
+            out.push(p.clone());
+        }
+    }
+    Ok((out, saw_dir))
 }
 
 fn swaps_dimensions(orient: Orientation) -> bool {
@@ -163,25 +246,24 @@ fn resize_and_orient(img: RgbImage, orient: Orientation, max_width: u32) -> Resu
     Ok(apply_orientation(resized, orient))
 }
 
-struct DecodedPreview {
-    image: RgbImage,
-    tag: &'static str,
-    camera: Option<String>,
-    orient: String,
+pub struct DecodedPreview {
+    pub image: RgbImage,
+    pub tag: &'static str,
+    pub exif: ExifSummary,
+    pub orient: String,
 }
 
-fn decode_stdin_image(max_width: u32) -> Result<DecodedPreview> {
+fn decode_stdin_image(max_width: u32, want_info: bool) -> Result<DecodedPreview> {
     let mut buf = Vec::new();
     io::stdin().read_to_end(&mut buf)?;
-    // Fast path for JPEG on stdin
     if buf.get(0..2) == Some(&[0xFF, 0xD8]) {
         if let Ok(rgb) = decode_jpeg_rgb8(&buf) {
-            let (orient, camera) = fast_raw::parse_jpeg_exif_meta(&buf, false);
+            let (orient, exif) = fast_raw::parse_jpeg_exif_meta(&buf, want_info);
             let final_img = resize_and_orient(rgb, orient, max_width)?;
             return Ok(DecodedPreview {
                 image: final_img,
                 tag: "stdin",
-                camera,
+                exif,
                 orient: format!("{:?}", orient),
             });
         }
@@ -197,23 +279,22 @@ fn decode_stdin_image(max_width: u32) -> Result<DecodedPreview> {
     Ok(DecodedPreview {
         image: final_img,
         tag: "stdin",
-        camera: None,
+        exif: ExifSummary::default(),
         orient: format!("{:?}", img_orient),
     })
 }
 
-fn decode_preview(
+pub fn decode_preview(
     path: &Path,
     full_decode: bool,
     max_width: u32,
     want_info: bool,
 ) -> Result<DecodedPreview> {
     if path == Path::new("-") {
-        return decode_stdin_image(max_width);
+        return decode_stdin_image(max_width, want_info);
     }
 
     if is_raw_path(path) {
-        // Fast path: seek-only container parse + SIMD zune-jpeg decode (reads ~300 KB instead of 40+ MB)
         if !full_decode {
             if let Some(fast) = fast_raw::extract_fast_raw_preview(path, max_width, want_info) {
                 if let Ok(rgb) = decode_jpeg_rgb8(&fast.jpeg) {
@@ -221,14 +302,13 @@ fn decode_preview(
                     return Ok(DecodedPreview {
                         image: final_img,
                         tag: "embedded",
-                        camera: fast.camera,
+                        exif: fast.exif,
                         orient: format!("{:?}", fast.orient),
                     });
                 }
             }
         }
 
-        // Fallback: full rawler decode (handles exotic formats or --full-decode)
         let rawsource = RawSource::new(path)
             .with_context(|| format!("Failed to open {}", path.display()))?;
         let decoder = rawler::get_decoder(&rawsource)
@@ -241,9 +321,13 @@ fn decode_preview(
             .and_then(|m| m.exif.orientation)
             .map(Orientation::from_u16)
             .unwrap_or(Orientation::Normal);
-        let camera = md
-            .as_ref()
-            .map(|m| format!("{} {}", m.make, m.model).trim().to_string());
+        let mut exif = ExifSummary::default();
+        if let Some(m) = md.as_ref() {
+            let cam = format!("{} {}", m.make, m.model).trim().to_string();
+            if !cam.is_empty() {
+                exif.camera = Some(cam);
+            }
+        }
 
         if !full_decode {
             if let Some(img) = decoder
@@ -257,7 +341,7 @@ fn decode_preview(
                 return Ok(DecodedPreview {
                     image: final_img,
                     tag: "embedded",
-                    camera,
+                    exif,
                     orient: format!("{:?}", orient),
                 });
             }
@@ -295,22 +379,21 @@ fn decode_preview(
         return Ok(DecodedPreview {
             image: final_img,
             tag: "demosaiced",
-            camera,
+            exif,
             orient: format!("{:?}", final_orient),
         });
     }
 
-    // Fast path for standard JPEG files
     if is_jpeg_path(path) {
         let data = std::fs::read(path)
             .with_context(|| format!("Failed to open image {}", path.display()))?;
         if let Ok(rgb) = decode_jpeg_rgb8(&data) {
-            let (orient, camera) = fast_raw::parse_jpeg_exif_meta(&data, want_info);
+            let (orient, exif) = fast_raw::parse_jpeg_exif_meta(&data, want_info);
             let final_img = resize_and_orient(rgb, orient, max_width)?;
             return Ok(DecodedPreview {
                 image: final_img,
                 tag: "jpeg",
-                camera,
+                exif,
                 orient: format!("{:?}", orient),
             });
         }
@@ -329,20 +412,26 @@ fn decode_preview(
     Ok(DecodedPreview {
         image: final_img,
         tag: "raster",
-        camera: None,
+        exif: ExifSummary::default(),
         orient: format!("{:?}", img_orient),
     })
 }
 
-fn encode_fast_png(image: &RgbImage) -> Result<Vec<u8>> {
+pub fn encode_png(image: &RgbImage, ssh_compress: bool) -> Result<Vec<u8>> {
     let (w, h) = (image.width(), image.height());
     let mut png_bytes = Vec::with_capacity((w as usize * h as usize * 3) / 2);
     {
         let mut encoder = png::Encoder::new(&mut png_bytes, w, h);
         encoder.set_color(png::ColorType::Rgb);
         encoder.set_depth(png::BitDepth::Eight);
-        encoder.set_compression(png::Compression::Fast);
-        encoder.set_filter(png::Filter::Sub);
+        if ssh_compress {
+            // Smaller wire payload over SSH/cellular links
+            encoder.set_compression(png::Compression::Balanced);
+            encoder.set_filter(png::Filter::Paeth);
+        } else {
+            encoder.set_compression(png::Compression::Fast);
+            encoder.set_filter(png::Filter::Sub);
+        }
         let mut writer = encoder.write_header()?;
         writer.write_image_data(image.as_raw())?;
     }
@@ -404,15 +493,192 @@ fn main() -> Result<()> {
     }
 
     if cli.files.is_empty() {
-        anyhow::bail!("Provide at least one FILE (or --clear). See `rawcat --help`.");
+        anyhow::bail!("Provide at least one FILE or DIR (or --clear). See `rawcat --help`.");
     }
 
-    for path in &cli.files {
+    let (paths, saw_dir) = expand_inputs(&cli.files)?;
+    if paths.is_empty() {
+        anyhow::bail!("No supported RAW or image files found.");
+    }
+
+    let max_width = if cli.auto_width {
+        kitty::auto_pixel_width().unwrap_or(cli.max_width)
+    } else {
+        cli.max_width
+    };
+    let ssh_compress = cli.ssh_compress || kitty::is_ssh();
+
+    // 1. Contact sheet grid mode (`--grid`)
+    if cli.grid {
         let t0 = Instant::now();
-        let decoded = decode_preview(path, cli.full_decode, cli.max_width, cli.info)?;
-        let (w, h) = (decoded.image.width(), decoded.image.height());
-        let png_bytes = encode_fast_png(&decoded.image)?;
+        let sheet_w = if max_width > 0 { max_width.max(960) } else { 1440 };
+        let (sheet, legend) =
+            layout::build_contact_sheet(&paths, cli.grid_cols, sheet_w, cli.full_decode)?;
+        let (w, h) = (sheet.width(), sheet.height());
+        let png_bytes = encode_png(&sheet, ssh_compress)?;
         let t_dec = t0.elapsed().as_secs_f64() * 1000.0;
+
+        if cli.stdout_png {
+            let mut stdout = io::stdout().lock();
+            stdout.write_all(&png_bytes)?;
+            stdout.flush()?;
+            return Ok(());
+        }
+
+        render::display_image(
+            cli.protocol,
+            Some(&sheet),
+            &png_bytes,
+            w,
+            h,
+            cli.cols,
+            tmux_pt,
+        )?;
+        eprintln!("\x1b[2m{}\x1b[0m", legend.join("  "));
+        if cli.info {
+            eprintln!(
+                "\x1b[2mgrid ({} images, {}x{}) | {:.0}ms | {:.0} KB\x1b[0m",
+                paths.len(),
+                w,
+                h,
+                t_dec,
+                png_bytes.len() as f64 / 1024.0
+            );
+        }
+        if cli.wait {
+            wait_for_keypress();
+            kitty::clear_kitty(tmux_pt);
+        }
+        return Ok(());
+    }
+
+    // 2. Side-by-side compare mode (`--compare`)
+    if cli.compare {
+        if paths.len() < 2 {
+            anyhow::bail!("--compare requires at least 2 image files.");
+        }
+        let t0 = Instant::now();
+        let per_w = if max_width > 0 {
+            (max_width / paths.len() as u32).max(320)
+        } else {
+            960
+        };
+        let mut imgs = Vec::with_capacity(paths.len());
+        let mut names = Vec::with_capacity(paths.len());
+        for p in &paths {
+            let dec = decode_preview(p, cli.full_decode, per_w, false)?;
+            imgs.push(dec.image);
+            names.push(
+                p.file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("image")
+                    .to_string(),
+            );
+        }
+        let stitched = layout::build_side_by_side(&imgs, max_width.max(1200))?;
+        let (w, h) = (stitched.width(), stitched.height());
+        let png_bytes = encode_png(&stitched, ssh_compress)?;
+        let t_dec = t0.elapsed().as_secs_f64() * 1000.0;
+
+        if cli.stdout_png {
+            let mut stdout = io::stdout().lock();
+            stdout.write_all(&png_bytes)?;
+            stdout.flush()?;
+            return Ok(());
+        }
+
+        render::display_image(
+            cli.protocol,
+            Some(&stitched),
+            &png_bytes,
+            w,
+            h,
+            cli.cols,
+            tmux_pt,
+        )?;
+        eprintln!("\x1b[2mcompare: {}\x1b[0m", names.join("  vs  "));
+        if cli.info {
+            eprintln!(
+                "\x1b[2m{}x{} | {:.0}ms | {:.0} KB\x1b[0m",
+                w,
+                h,
+                t_dec,
+                png_bytes.len() as f64 / 1024.0
+            );
+        }
+        if cli.wait {
+            wait_for_keypress();
+            kitty::clear_kitty(tmux_pt);
+        }
+        return Ok(());
+    }
+
+    // 3. Interactive viewer & quick culler (`-I` or when a directory is passed)
+    if cli.interactive || (saw_dir && !cli.stdout_png && paths.len() > 1) {
+        let picks = tui::run_interactive(
+            &paths,
+            &tui::TuiOptions {
+                max_width,
+                cols: cli.cols,
+                full_decode: cli.full_decode,
+                show_info: cli.info || cli.hist,
+                protocol: cli.protocol,
+                tmux_pt,
+                ssh_compress,
+            },
+        )?;
+        if !picks.is_empty() {
+            if let Some(ref out_path) = cli.picks_out {
+                let content = picks
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    + "\n";
+                std::fs::write(out_path, content)?;
+            }
+            for p in &picks {
+                println!("{}", p.display());
+            }
+        }
+        return Ok(());
+    }
+
+    // 4. Standard single/multi-file display (with optional disk PNG cache)
+    let use_cache = !cli.no_cache && !cli.info && !cli.hist;
+    for path in &paths {
+        let t0 = Instant::now();
+        let cache_key = if use_cache && path != Path::new("-") {
+            cache::cache_key(path, max_width, cli.full_decode, ssh_compress)
+        } else {
+            None
+        };
+
+        if let Some(key) = cache_key {
+            if let Some((png_bytes, w, h)) = cache::get_cached_png(key) {
+                if cli.stdout_png {
+                    let mut stdout = io::stdout().lock();
+                    stdout.write_all(&png_bytes)?;
+                    stdout.flush()?;
+                    continue;
+                }
+                render::display_image(cli.protocol, None, &png_bytes, w, h, cli.cols, tmux_pt)?;
+                if cli.wait {
+                    wait_for_keypress();
+                    kitty::clear_kitty(tmux_pt);
+                }
+                continue;
+            }
+        }
+
+        let decoded = decode_preview(path, cli.full_decode, max_width, cli.info)?;
+        let (w, h) = (decoded.image.width(), decoded.image.height());
+        let png_bytes = encode_png(&decoded.image, ssh_compress)?;
+        let t_dec = t0.elapsed().as_secs_f64() * 1000.0;
+
+        if let Some(key) = cache_key {
+            cache::put_cached_png(key, &png_bytes);
+        }
 
         if cli.stdout_png {
             let mut stdout = io::stdout().lock();
@@ -422,7 +688,15 @@ fn main() -> Result<()> {
         }
 
         let t_tx0 = Instant::now();
-        kitty::display_png_in_kitty(&png_bytes, w, h, cli.cols, tmux_pt)?;
+        render::display_image(
+            cli.protocol,
+            Some(&decoded.image),
+            &png_bytes,
+            w,
+            h,
+            cli.cols,
+            tmux_pt,
+        )?;
         let t_tx = t_tx0.elapsed().as_secs_f64() * 1000.0;
 
         if cli.info {
@@ -430,16 +704,16 @@ fn main() -> Result<()> {
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("image");
-            let cam = decoded
-                .camera
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .map(|c| format!(" | {}", c))
-                .unwrap_or_default();
+            let exif_str = decoded.exif.format_compact();
+            let exif_part = if exif_str.is_empty() {
+                String::new()
+            } else {
+                format!(" | {}", exif_str)
+            };
             eprintln!(
                 "\x1b[2m{}{} | {} {}x{} ({}) | decode={:.0}ms | tx={:.0}ms | {:.0} KB\x1b[0m",
                 fname,
-                cam,
+                exif_part,
                 decoded.tag,
                 w,
                 h,
@@ -448,6 +722,10 @@ fn main() -> Result<()> {
                 t_tx,
                 png_bytes.len() as f64 / 1024.0
             );
+        }
+
+        if cli.hist {
+            eprintln!("{}", hist::format_histogram(&decoded.image, 32));
         }
 
         if cli.wait {

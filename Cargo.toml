@@ -1,6 +1,6 @@
 [package]
 name = "rawcat"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 readme = "README.md"
@@ -19,6 +19,7 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 libc = "0.2"
 png = "0.18"
 rawler = "0.8"
+rayon = "1.10"
 zune-jpeg = "0.5"
 
 [profile.release]

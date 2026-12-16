@@ -1,8 +1,5 @@
-//! Native pure-Rust Kitty Graphics Protocol emitter with tmux Unicode Placeholders.
-//!
-//! Eliminates `kitten icat` subprocess startup, PNG re-decode/upscale/re-encode,
-//! and `--detection-timeout` latency (~90–300ms -> ~1ms), while keeping full
-//! Kitty + SSH + tmux + fzf compatibility.
+//! Native pure-Rust Kitty Graphics Protocol emitter with tmux Unicode Placeholders
+//! and local `t=t` temp-file fast transfer.
 
 use anyhow::Result;
 use base64::Engine;
@@ -53,7 +50,6 @@ const DIACRITICS: &[char] = &[
 static NEXT_IMG_SEQ: AtomicU32 = AtomicU32::new(1);
 
 fn next_image_id() -> u32 {
-    // 24-bit non-zero ID (1..=0x00FF_FFFF) so we don't need a 3rd diacritic in tmux placeholders
     let pid = std::process::id();
     let seq = NEXT_IMG_SEQ.fetch_add(1, Ordering::Relaxed);
     let raw = (pid.wrapping_mul(2654435761) ^ seq.wrapping_mul(40503)) & 0x00FF_FFFF;
@@ -62,6 +58,12 @@ fn next_image_id() -> u32 {
 
 pub fn in_tmux() -> bool {
     std::env::var_os("TMUX").is_some()
+}
+
+pub fn is_ssh() -> bool {
+    std::env::var_os("SSH_CONNECTION").is_some()
+        || std::env::var_os("SSH_CLIENT").is_some()
+        || std::env::var_os("SSH_TTY").is_some()
 }
 
 fn push_apc(out: &mut Vec<u8>, header: &str, payload: &[u8], use_tmux: bool) {
@@ -85,7 +87,6 @@ fn push_apc(out: &mut Vec<u8>, header: &str, payload: &[u8], use_tmux: bool) {
 }
 
 pub fn terminal_pane_window_size() -> Option<(u16, u16, u16, u16)> {
-    // 1. Inside `fzf --preview`, fzf pipes stdout (no TTY ioctl) and provides exact preview box cells.
     if let (Ok(c_str), Ok(l_str)) = (
         std::env::var("FZF_PREVIEW_COLUMNS"),
         std::env::var("FZF_PREVIEW_LINES"),
@@ -97,19 +98,16 @@ pub fn terminal_pane_window_size() -> Option<(u16, u16, u16, u16)> {
         }
     }
 
-    // 2. Normal terminal / tmux split pane: ioctl(TIOCGWINSZ) returns the exact active pane size.
     unsafe {
         let mut ws: libc::winsize = std::mem::zeroed();
         for fd in [libc::STDOUT_FILENO, libc::STDERR_FILENO, libc::STDIN_FILENO] {
             if libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) == 0 && ws.ws_col > 0 && ws.ws_row > 0 {
                 let cols = ws.ws_col;
-                // Reserve 2 rows for prompt / info line so the image never scrolls off top
-                let rows = ws.ws_row.saturating_sub(2).max(4);
+                let rows = ws.ws_row.saturating_sub(3).max(4);
                 let (wpx, hpx) = if ws.ws_xpixel > 0 && ws.ws_ypixel > 0 {
                     let cell_h = ws.ws_ypixel as f32 / ws.ws_row as f32;
                     (ws.ws_xpixel, (cell_h * rows as f32).round().max(16.0) as u16)
                 } else {
-                    // tmux panes often report 0x0 pixels; standard monospace cell is ~1:2
                     (cols.saturating_mul(10), rows.saturating_mul(20))
                 };
                 return Some((cols, rows, wpx, hpx));
@@ -119,7 +117,27 @@ pub fn terminal_pane_window_size() -> Option<(u16, u16, u16, u16)> {
     }
 }
 
-fn compute_cell_placement(img_w: u32, img_h: u32, cols_override: Option<u32>) -> (u32, u32) {
+/// Auto-detect an optimal pixel width from the terminal's actual pixel dimensions (if reported).
+pub fn auto_pixel_width() -> Option<u32> {
+    unsafe {
+        let mut ws: libc::winsize = std::mem::zeroed();
+        for fd in [libc::STDOUT_FILENO, libc::STDERR_FILENO, libc::STDIN_FILENO] {
+            if libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) == 0 && ws.ws_xpixel > 0 {
+                return Some((ws.ws_xpixel as u32).clamp(320, 2400));
+            }
+        }
+    }
+    if let Ok(c_str) = std::env::var("FZF_PREVIEW_COLUMNS") {
+        if let Ok(cols) = c_str.parse::<u32>() {
+            if cols > 0 {
+                return Some((cols * 12).clamp(320, 1600));
+            }
+        }
+    }
+    None
+}
+
+pub fn compute_cell_placement(img_w: u32, img_h: u32, cols_override: Option<u32>) -> (u32, u32) {
     let img_w = img_w.max(1) as f32;
     let img_h = img_h.max(1) as f32;
     let max_dim = DIACRITICS.len() as u32;
@@ -136,14 +154,15 @@ fn compute_cell_placement(img_w: u32, img_h: u32, cols_override: Option<u32>) ->
             return (c, r.min(max_dim));
         }
 
-        // Fit both width and height of the pane while preserving aspect ratio (like --fit=both --scale-up)
         let scale = (wpx as f32 / img_w).min(hpx as f32 / img_h);
         let c = ((img_w * scale) / cell_w).round().max(1.0) as u32;
         let r = ((img_h * scale) / cell_h).round().max(1.0) as u32;
-        return (c.min(pcols as u32).min(max_dim), r.min(prows as u32).min(max_dim));
+        return (
+            c.min(pcols as u32).min(max_dim),
+            r.min(prows as u32).min(max_dim),
+        );
     }
 
-    // Fallback when no TTY / fzf dimensions are available
     let c = cols_override.filter(|&c| c > 0).unwrap_or(80).min(max_dim);
     let r = ((c as f32) * (img_h / img_w) * 0.5).round().max(1.0) as u32;
     (c, r.min(max_dim))
@@ -159,10 +178,29 @@ pub fn display_png_in_kitty(
     let use_tmux = tmux_pt.unwrap_or_else(in_tmux);
     let (target_cols, target_rows) = compute_cell_placement(img_w, img_h, cols);
 
+    // Local fast path: use Kitty `t=t` temporary-file transfer (avoids base64 streaming over PTY).
+    // Kitty requires "tty-graphics-protocol" in the temp file path for `t=t` auto-unlink.
+    if !use_tmux && !is_ssh() {
+        let seq = NEXT_IMG_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = std::env::temp_dir()
+            .join(format!("rawcat-tty-graphics-protocol-{}-{}.png", std::process::id(), seq));
+        if std::fs::write(&tmp_path, png_bytes).is_ok() {
+            let path_b64 = base64::engine::general_purpose::STANDARD
+                .encode(tmp_path.to_string_lossy().as_bytes());
+            let mut out = Vec::with_capacity(path_b64.len() + 64);
+            let header = format!("a=T,f=100,t=t,q=2,c={},r={}", target_cols, target_rows);
+            push_apc(&mut out, &header, path_b64.as_bytes(), false);
+            out.push(b'\n');
+            let mut stdout = io::stdout().lock();
+            stdout.write_all(&out)?;
+            stdout.flush()?;
+            return Ok(());
+        }
+    }
+
     let b64 = base64::engine::general_purpose::STANDARD.encode(png_bytes);
     let b64_bytes = b64.as_bytes();
 
-    // Pre-allocate a single contiguous output buffer so we issue one write_all() syscall
     let num_chunks = (b64_bytes.len() + 4095) / 4096;
     let placeholder_est = if use_tmux {
         (target_rows as usize) * (target_cols as usize) * 10 + 64
@@ -202,7 +240,6 @@ pub fn display_png_in_kitty(
     }
 
     if use_tmux {
-        // Emit Kitty Unicode Placeholders grid so tmux tracks cursor/panes/scrollback natively
         let r_col = (img_id >> 16) & 0xFF;
         let g_col = (img_id >> 8) & 0xFF;
         let b_col = img_id & 0xFF;
